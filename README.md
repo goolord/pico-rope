@@ -35,7 +35,7 @@ applyChange from to new rope = Rope.replace Bytes i j new rope
 
 Standalone suite on GHC 9.14.1 (`-O2 +RTS -A32m -T`): 100,000 generated lines
 (4.03 MB text) plus 8,000-line language-server workloads. Fresh rope live heap
-is 4.52 MB; after 10,000 random inserts, 4.50 MB (vs 5.08 MB / 11.6 MB for
+is 4.47 MB; after 10,000 random inserts, 4.54 MB (vs 5.08 MB / 11.6 MB for
 `text-rope`).
 
 ![Timings, allocation, and live heap: pico-rope, text-rope, yi-rope, core-text](bench/results.svg)
