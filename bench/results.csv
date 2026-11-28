@@ -1,0 +1,77 @@
+Name,Mean (ps),2*Stdev (ps),Allocated,Copied,Peak Memory
+All.100k lines.fromText.pico-rope,1706695556,24129444,4482081,325706,142606336
+All.100k lines.fromText.text-rope,3710937500,193035554,11687657,424,142606336
+All.100k lines.fromText.yi-rope,7862854003,403103660,2710935,31440,142606336
+All.100k lines.fromText.core-text,9662,840,55,0,142606336
+All.100k lines.toText.pico-rope,220489501,17121260,4029361,156,169869312
+All.100k lines.toText.text-rope,36507,3138,383,0,169869312
+All.100k lines.toText.yi-rope,1147460937,111148300,8074779,11572,169869312
+All.100k lines.toText.core-text,73015,3390,543,0,169869312
+"All.100k lines.after 10k edits, toText.pico-rope",223541259,13893536,4039365,152,169869312
+"All.100k lines.after 10k edits, toText.text-rope",474548339,41189288,5253712,690,169869312
+"All.100k lines.after 10k edits, toText.yi-rope",1953125000,167705098,11554567,39851,169869312
+"All.100k lines.after 10k edits, toText.core-text",3186035156,111148300,15203701,197152,169869312
+All.100k lines.10k random inserts.pico-rope,3674316406,61906764,12475403,712019,169869312
+All.100k lines.10k random inserts.text-rope,20751953125,1762650460,75432052,4937451,169869312
+All.100k lines.10k random inserts.yi-rope,103320312500,5303673734,330542853,20176103,193986560
+All.100k lines.10k random inserts.core-text,376757812500,4430209680,320612931,25998688,218103808
+"All.100k lines.after 10k edits, 10k random inserts.pico-rope",3942871093,222296600,12190024,762126,218103808
+"All.100k lines.after 10k edits, 10k random inserts.text-rope",21923828125,1325918432,87232739,6324672,218103808
+"All.100k lines.after 10k edits, 10k random inserts.yi-rope",103515625000,7050601840,335473313,22315685,218103808
+"All.100k lines.after 10k edits, 10k random inserts.core-text",194531250000,17720838720,303684126,14635800,218103808
+All.100k lines.100 bursts of 100 keystrokes.pico-rope,424194335,17305506,2265990,3403,218103808
+All.100k lines.100 bursts of 100 keystrokes.text-rope,3692626953,220331306,15352757,278288,218103808
+All.100k lines.100 bursts of 100 keystrokes.yi-rope,63476562500,1341640786,301220629,494044,218103808
+All.100k lines.100 bursts of 100 keystrokes.core-text,5237500000000,364367276932,260233950,840216,218103808
+"All.100k lines.after 10k edits, 100 bursts of 100 keystrokes.pico-rope",409317016,5179368,2236929,3649,218103808
+"All.100k lines.after 10k edits, 100 bursts of 100 keystrokes.text-rope",2343750000,222296600,16640619,360540,218103808
+"All.100k lines.after 10k edits, 100 bursts of 100 keystrokes.yi-rope",76757812500,3556745626,350294140,517624,218103808
+"All.100k lines.after 10k edits, 100 bursts of 100 keystrokes.core-text",153906250000,14226982506,312413597,1122133,218103808
+All.100k lines.10k keystrokes in one spot.pico-rope,323486328,27787074,2130570,599,218103808
+All.100k lines.10k keystrokes in one spot.text-rope,2838134765,110165652,23650157,74301,218103808
+All.100k lines.10k keystrokes in one spot.yi-rope,62304687500,5303673734,315695733,249351,218103808
+"All.100k lines.after 10k edits, 10k keystrokes in one spot.pico-rope",310516357,13893536,2136601,564,218103808
+"All.100k lines.after 10k edits, 10k keystrokes in one spot.text-rope",1126098632,69222026,10158497,207261,218103808
+"All.100k lines.after 10k edits, 10k keystrokes in one spot.yi-rope",90429687500,3556745626,397533508,82370,218103808
+"All.100k lines.after 10k edits, 10k keystrokes in one spot.core-text",152148437500,14038314270,321416707,822728,218103808
+All.100k lines.10k random deletes.pico-rope,3576660156,222296600,12374638,762483,218103808
+All.100k lines.10k random deletes.text-rope,425000000000,13164850216,2674446046,39643828,221249536
+All.100k lines.10k random deletes.yi-rope,84960937500,2683281572,294494909,23411310,221249536
+All.100k lines.10k random deletes.core-text,534375000000,28453965012,340453392,18719017,221249536
+All.100k lines.10k random splits.pico-rope,6787109375,444593202,25099795,1734,221249536
+All.100k lines.10k random splits.text-rope,1609375000000,42932505166,20074286,5665,221249536
+All.100k lines.10k random splits.yi-rope,109179687500,8797529948,142399268,9571,221249536
+"All.100k lines.after 10k edits, 10k random splits.pico-rope",7202148437,335410196,25447531,1774,221249536
+"All.100k lines.after 10k edits, 10k random splits.text-rope",19335937500,1778372812,107011591,6443,221249536
+"All.100k lines.after 10k edits, 10k random splits.yi-rope",98828125000,5303673734,184690137,14561,221249536
+"All.100k lines.after 10k edits, 10k random splits.core-text",82031250000,5366563144,159703648,10361,221249536
+"All.100k lines.one long line, 10k random inserts.pico-rope",3674316406,331479608,12470585,751739,221249536
+"All.100k lines.one long line, 10k random inserts.text-rope",17456054687,335410196,66006991,2932891,221249536
+"All.100k lines.one long line, 10k random inserts.yi-rope",100000000000,8860419360,326215995,18614039,221249536
+"All.100k lines.one long line, 10k random inserts.core-text",316796875000,19341988004,319441969,24752389,221249536
+"All.100k lines.100 bursts of 100 keystrokes, reading line after each.pico-rope",1290893554,123813528,3385188,5469,221249536
+"All.100k lines.100 bursts of 100 keystrokes, reading line after each.text-rope",216210937500,6177137786,826681904,5202496,221249536
+"All.100k lines.100 bursts of 100 keystrokes, reading line after each.yi-rope",265625000000,21466252582,544985229,438908,221249536
+All.100k lines.10k getLine.pico-rope,1425170898,41434950,371993,11,221249536
+All.100k lines.10k getLine.text-rope,1606250000000,70883354886,32097318,5612,221249536
+All.100k lines.10k getLine.yi-rope,125585937500,3556745626,227816690,16444,221249536
+"All.100k lines.after 10k edits, 10k getLine.pico-rope",1480102539,110165652,372949,11,221249536
+"All.100k lines.after 10k edits, 10k getLine.text-rope",15478515625,553776210,78875498,4118,221249536
+"All.100k lines.after 10k edits, 10k getLine.yi-rope",114062500000,4430209680,259561420,17751,221249536
+All.100k lines.10k edits at UTF-16 positions.pico-rope,5139160156,384105816,12532922,841599,221249536
+All.100k lines.10k edits at UTF-16 positions.text-rope,45507812500,3556745626,147795017,14974450,221249536
+All.100k lines.10k byte offsets to UTF-16 positions.pico-rope,1657104492,164757156,3874,1,221249536
+"All.language server, 8k lines.typing, edits alone.pico-rope",180435180,15476690,537724,293,221249536
+"All.language server, 8k lines.typing, edits alone.text-rope",5749511718,331479608,13286342,8636,221249536
+"All.language server, 8k lines.typing, completion prefix.pico-rope",302124023,17305506,737102,481,221249536
+"All.language server, 8k lines.typing, completion prefix.text-rope",7495117187,444593202,23432055,15307,221249536
+"All.language server, 8k lines.rename, 200 edits.pico-rope",143814086,6946768,543921,8,221249536
+"All.language server, 8k lines.rename, 200 edits.text-rope",8325195312,553776210,1321347,1412,221249536
+"All.language server, 8k lines.semantic tokens.pico-rope",1660156250,151109280,987645,36,221249536
+"All.language server, 8k lines.semantic tokens.pico-rope (stateless)",10266113281,331479608,1668998,50,221249536
+"All.language server, 8k lines.semantic tokens.text-rope",39648437500,1981016472,243589784,10055,221249536
+"All.language server, 8k lines.position conversions.pico-rope",431823730,27787074,414463,12,221249536
+"All.language server, 8k lines.position conversions.pico-rope (stateless)",3125000000,111148300,36049,4,221249536
+"All.language server, 8k lines.position conversions.text-rope",190625000000,17720838720,81697656,2760,221249536
+"All.language server, 8k lines.reading lines.pico-rope",1138305664,96517776,1426293,34,221249536
+"All.language server, 8k lines.reading lines.text-rope",44433593750,1341640786,7663649,269,221249536
