@@ -22,86 +22,37 @@
 module Data.Text.PicoRope
   ( -- * Rope
     Rope
-
     -- * Units and metrics
-  , Unit (..)
-  , Metrics (..)
-  , count
-
+  , Unit (..), Metrics (..), count
     -- * Construction
-  , empty
-  , singleton
-  , fromText
-  , fromLazyText
-
+  , empty, singleton, fromText, fromLazyText
     -- * Deconstruction
-  , toText
-  , toLazyText
-  , toString
-  , toChunks
-  , foldrChunks
-  , foldlChunks'
-  , chunkAt
-
+  , toText, toLazyText, toString, toChunks, foldrChunks, foldlChunks', chunkAt
     -- * Output
-  , hPutUtf8
-  , writeFileUtf8
-
+  , hPutUtf8, writeFileUtf8
     -- * Queries
-  , null
-  , length
-  , lineCount
-  , metrics
-
+  , null, length, lineCount, metrics
     -- * Combining and breaking
-  , append
-  , splitAt
-  , take
-  , drop
-  , slice
-  , sliceText
-
+  , append, splitAt, take, drop, slice, sliceText
     -- * Editing
-  , insert
-  , delete
-  , replace
-
+  , insert, delete, replace
     -- * Lines
-  , getLine
-  , lines
-
+  , getLine, lines
     -- * Unit conversion
-  , metricsAt
-  , convert
-
+  , metricsAt, convert
     -- * Positions
-  , Position (..)
-  , splitAtPosition
-  , metricsAtPosition
-  , metricsAtLineAndPosition
-  , metricsToPosition
-  , offsetToPosition
-  , positionToOffset
-
+  , Position (..), splitAtPosition, metricsAtPosition, metricsAtLineAndPosition
+  , metricsToPosition, offsetToPosition, positionToOffset
     -- * Read cursor
-  , Cursor
-  , cursor
-  , cursorGetLine
-  , cursorMetricsAtPosition
-  , cursorMetricsAtLineAndPosition
-  , cursorSliceText
-
+  , Cursor, cursor, cursorGetLine, cursorMetricsAtPosition
+  , cursorMetricsAtLineAndPosition, cursorSliceText
     -- * Predicate search
-  , splitWhere
-  , metricsWhere
-
+  , splitWhere, metricsWhere
     -- * Diagnostics
-  , height
-  , invariants
+  , height, invariants
   ) where
 
 import Control.DeepSeq (NFData (..))
-import qualified Data.List as L
 import Data.String (IsString (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -118,31 +69,20 @@ import Prelude hiding (drop, getLine, length, lines, null, splitAt, take)
 ------------------------------------------------------------------------------
 -- Representation and typing buffer
 
--- | Cached target leaf for an active typing burst.
 data TypingFocus = TypingFocus
   { tfLeafBefore :: {-# UNPACK #-} !Metrics
   , tfLeafMetrics :: {-# UNPACK #-} !PackedMetrics
   , tfLeafArr :: {-# UNPACK #-} !ByteArray
   , tfLeafOff :: {-# UNPACK #-} !Int
   , tfStartMetrics :: {-# UNPACK #-} !Metrics
+  , tfLineFrom :: {-# UNPACK #-} !Int
+  , tfLineLf :: {-# UNPACK #-} !Int
   }
 
 -- | Persistent UTF-8 text rope.
 data Rope
-  = Settled
-      Node
-      !Unit
-      {-# UNPACK #-} !Int
-      {-# UNPACK #-} !Int
-  | Typing
-      LazyNode
-      Node
-      !TypingFocus
-      !Unit
-      {-# UNPACK #-} !Int
-      {-# UNPACK #-} !ByteArray
-      {-# UNPACK #-} !PackedMetrics
-      {-# UNPACK #-} !Int
+  = Settled Node !Unit {-# UNPACK #-} !Int {-# UNPACK #-} !Int
+  | Typing LazyNode Node !TypingFocus !Unit {-# UNPACK #-} !Int {-# UNPACK #-} !ByteArray {-# UNPACK #-} !PackedMetrics {-# UNPACK #-} !Int
 
 rootOf :: Rope -> Node
 rootOf (Settled root _ _ _) = root
@@ -151,8 +91,7 @@ rootOf (Typing (LazyNode root) _ _ _ _ _ _ _) = root
 
 pattern Rope :: Node -> Rope
 pattern Rope root <- (rootOf -> root)
-  where
-    Rope root = Settled root Bytes (-1) 0
+  where Rope root = Settled root Bytes (-1) 0
 
 {-# COMPLETE Rope #-}
 
@@ -162,7 +101,11 @@ locateFocus !u !k = go mempty (max 0 k)
     go !acc !j node = case node of
       Leaf pm arr ->
         let !b = leafOffset u j pm arr
-         in TypingFocus acc pm arr b (acc <> leafPrefixMetrics pm arr b)
+            !startM = acc <> leafPrefixMetrics pm arr b
+            !pLines = newlines startM - newlines acc
+            !lineFrom = if pLines > 0 then findNewlineBack arr b + 1 else if bytes acc == 0 then 0 else -1
+            !lineLf = if pLines < packedLines pm then findNewline arr b else -1
+         in TypingFocus acc pm arr b startM lineFrom lineLf
       Inner total h cs -> case seekChild u h j total cs of
         (# i#, bb#, bc#, bu#, bl# #) ->
           let !bef = Metrics (I# bb#) (I# bc#) (I# bu#) (I# bl#)
@@ -172,125 +115,94 @@ locateFocus !u !k = go mempty (max 0 k)
 typingWith :: Node -> TypingFocus -> Unit -> Int -> ByteArray -> PackedMetrics -> Int -> Rope
 typingWith base focus u start run typed room =
   let !bOff = bytes (tfStartMetrics focus)
-      root = LazyNode (edited Bytes bOff bOff (chunkText run) base)
-   in Typing root base focus u start run typed room
+   in Typing (LazyNode (edited Bytes bOff bOff (chunkText run) base)) base focus u start run typed room
 {-# INLINE typingWith #-}
-
-typingNext :: Unit -> Int -> PackedMetrics -> Int
-typingNext u start typed = start + packedLane (unitShift u) typed
-{-# INLINE typingNext #-}
 
 typingLineText :: Int -> LazyNode -> Node -> TypingFocus -> ByteArray -> PackedMetrics -> Text
 typingLineText !l lazyRoot base focus run typed
   | l > newlines (nodeMetrics base) + rLines = T.empty
   | l < l0 = lineTextNode l base
-  | l > l0 + vLines = lineTextNode (l - rLines) base
-  | l == curLine && (curLine > l0 || bytes leafBefore == 0) && pLines < packedLines leafPm =
-      let !fromP = if rLines == 0 && pLines > 0 then findNewlineBack leafArr leafOff + 1 else 0
-          !toP = if rLines == 0 then leafOff else 0
-          !fromR = if rLines == 0 then 0 else findNewlineBack run runSize + 1
-          !lf = findNewline leafArr leafOff
-       in joinLine3 leafArr fromP toP run fromR runSize leafArr leafOff lf
+  | l > l0 + packedLines leafPm + rLines = lineTextNode (l - rLines) base
+  | l == curLine && lf >= 0 && (rLines > 0 || lineFrom >= 0) =
+      joinLine3 leafArr fromP toP run fromR runSize leafArr leafOff lf
   | otherwise = case lazyRoot of LazyNode root -> lineTextNode l root
   where
-    !leafBefore = tfLeafBefore focus
-    !leafPm = tfLeafMetrics focus
-    !leafArr = tfLeafArr focus
-    !leafOff = tfLeafOff focus
-    !runSize = sizeofByteArray run
-    !l0 = newlines leafBefore
-    !pLines = newlines (tfStartMetrics focus) - l0
-    !rLines = packedLines typed
-    !vLines = packedLines leafPm + rLines
-    !curLine = l0 + pLines + rLines
+    !leafPm = tfLeafMetrics focus; !leafArr = tfLeafArr focus; !leafOff = tfLeafOff focus
+    !lineFrom = tfLineFrom focus; !lf = tfLineLf focus; !runSize = sizeofByteArray run
+    !l0 = newlines (tfLeafBefore focus); !rLines = packedLines typed
+    !curLine = newlines (tfStartMetrics focus) + rLines
+    !fromP = if rLines == 0 then lineFrom else 0
+    !toP = if rLines == 0 then leafOff else 0
+    !fromR = if rLines == 0 then 0 else findNewlineBack run runSize + 1
 {-# NOINLINE typingLineText #-}
 
 typingLinePosition :: Bool -> Unit -> Int -> Int -> LazyNode -> Node -> TypingFocus -> ByteArray -> PackedMetrics -> Span
 typingLinePosition !wanted !u !l0 !c lazyRoot base focus run typed
   | l < l0Leaf = linePositionNode wanted u l0 c base
-  | l > l0Leaf + vLines = case linePositionNode wanted u (l - rLines) c base of
+  | l > l0Leaf + packedLines leafPm + rLines = case linePositionNode wanted u (l - rLines) c base of
       Span s a -> Span (s <> runM) (a <> runM)
-  | l == curLine && (curLine > l0Leaf || bytes leafBefore == 0) && pLines < packedLines leafPm = cursorSpan
+  | l == curLine && lf >= 0 && (rLines > 0 || lineFrom >= 0) = cursorSpan
   | otherwise = case lazyRoot of LazyNode root -> linePositionNode wanted u l0 c root
   where
     !l = max 0 l0
-    !leafBefore = tfLeafBefore focus
-    !leafPm = tfLeafMetrics focus
-    !leafArr = tfLeafArr focus
-    !leafOff = tfLeafOff focus
-    !startM = tfStartMetrics focus
-    !runM = unpackMetrics typed
-    !runSize = sizeofByteArray run
-    !l0Leaf = newlines leafBefore
-    !pLines = newlines startM - l0Leaf
-    !rLines = packedLines typed
-    !vLines = packedLines leafPm + rLines
-    !curLine = l0Leaf + pLines + rLines
+    !leafPm = tfLeafMetrics focus; !leafArr = tfLeafArr focus; !leafOff = tfLeafOff focus
+    !lineFrom = tfLineFrom focus; !lf = tfLineLf focus; !startM = tfStartMetrics focus
+    !runM = unpackMetrics typed; !runSize = sizeofByteArray run
+    !l0Leaf = newlines (tfLeafBefore focus); !rLines = packedLines typed; !curLine = newlines startM + rLines
     cursorSpan
       | u /= Lines && c == count u preM + count u midM && (lf > leafOff || runSize == fromR || byteAt run (runSize - 1) /= 0x0D) =
           Span lineStart curM
-      | otherwise = cursorCol
+      | c <= 0 = Span lineStart lineStart
+      | u == Lines = Span lineStart (lineStart <> preM <> segR <> sliceOfLine leafPm leafArr leafOff endS)
+      | c < uP = case columnSpan u c leafPm leafArr fromP toP of
+          (# b#, dc#, du# #) -> Span lineStart (lineStart <> Metrics (I# b# - fromP) (I# dc#) (I# du#) 0)
+      | c < uP + uR = case columnSpan u (c - uP) typed run fromR endR of
+          (# b#, dc#, du# #) -> Span lineStart (lineStart <> preM <> Metrics (I# b# - fromR) (I# dc#) (I# du#) 0)
+      | otherwise = case columnSpan u (c - uP - uR) leafPm leafArr leafOff endS of
+          (# b#, dc#, du# #) -> Span lineStart (lineStart <> preM <> segR <> Metrics (I# b# - leafOff) (I# dc#) (I# du#) 0)
       where
-        !fromP = if rLines == 0 && pLines > 0 then findNewlineBack leafArr leafOff + 1 else 0
+        !fromP = if rLines == 0 then lineFrom else 0
         !toP = if rLines == 0 then leafOff else 0
         !fromR = if rLines == 0 then 0 else findNewlineBack run runSize + 1
-        !lf = findNewline leafArr leafOff
         !preM = if toP > fromP then sliceOfLine leafPm leafArr fromP toP else mempty
         !midM = if rLines == 0 then runM else sliceOfLine typed run fromR runSize
         !curM = startM <> runM
         !lineStart = curM `subMetrics` (preM <> midM)
-        cursorCol
-          | c <= 0 = Span lineStart lineStart
-          | u == Lines = Span lineStart (lineStart <> preM <> segR <> sliceOfLine leafPm leafArr leafOff endS)
-          | c < uP = Span lineStart (lineStart <> sliceOfLine leafPm leafArr fromP (columnOf u c leafPm leafArr fromP toP))
-          | c < uP + uR = Span lineStart ((lineStart <> preM) <> sliceOfLine typed run fromR (columnOf u (c - uP) typed run fromR endR))
-          | otherwise = Span lineStart ((lineStart <> preM <> segR) <> sliceOfLine leafPm leafArr leafOff (columnOf u (c - uP - uR) leafPm leafArr leafOff endS))
-          where
-            !endS = if lf > leafOff then contentEnd leafArr leafOff lf else leafOff
-            !endR = if lf == leafOff && runSize > fromR then contentEnd run fromR runSize else runSize
-            !segR = if endR == runSize then midM else sliceOfLine typed run fromR endR
-            !uP = count u preM
-            !uR = count u segR
+        !endS = if lf > leafOff then contentEnd leafArr leafOff lf else leafOff
+        !endR = if lf == leafOff && runSize > fromR then contentEnd run fromR runSize else runSize
+        !segR = if endR == runSize then midM else sliceOfLine typed run fromR endR
+        !uP = count u preM; !uR = count u segR
 {-# NOINLINE typingLinePosition #-}
 
 typingMetricsAt :: Unit -> Int -> Node -> TypingFocus -> ByteArray -> PackedMetrics -> Metrics
 typingMetricsAt !u !k base focus run typed
   | k <= 0 = mempty
   | k <= startU = metricsAtNode u k base
-  | inRun =
-      let !k' = k - startU
-          !b = leafOffset u k' typed run
+  | if u == Lines then k <= startU + runU else k < startU + runU =
+      let !k' = k - startU; !b = leafOffset u k' typed run
        in startM <> (if u == Lines then leafPrefixWithLines typed run b k' else leafPrefixMetrics typed run b)
   | otherwise = metricsAtNode u (k - runU) base <> unpackMetrics typed
-  where
-    !startM = tfStartMetrics focus
-    !startU = count u startM
-    !runU = packedLane (unitShift u) typed
-    !inRun = if u == Lines then k <= startU + runU else k < startU + runU
+  where !startM = tfStartMetrics focus; !startU = count u startM; !runU = packedUnit u typed
 {-# NOINLINE typingMetricsAt #-}
 
 insertText :: Unit -> Int -> Text -> Rope -> Rope
 insertText u i t@(TI.Text (A.ByteArray ba) off len) r = case r of
   Typing lazyRoot base focus ru start run typed room
     | len <= room && u /= Lines && matchesRun ru start focus typed ->
-        let !tm = slicePacked src off len
-         in typingWith base focus ru start (concatSlices run 0 (sizeofByteArray run) src off len) (typed + tm) (room - len)
+        typingWith base focus ru start (concatSlices run 0 (sizeofByteArray run) src off len) (typed + slicePacked src off len) (room - len)
     | otherwise -> case lazyRoot of
-        LazyNode root -> settled root ru (typingNext ru start typed) room
+        LazyNode root -> settled root ru (start + packedUnit ru typed) room
   Settled root hu hint room -> settled root hu hint room
   where
     src = ByteArray ba
     matchesRun !ru !start !focus !typed
-      | ru == u && typingNext ru start typed == i = True
-      | otherwise =
-          let !startM = tfStartMetrics focus
-           in start == count ru startM && i == count u startM + packedLane (unitShift u) typed
+      | ru == u && start + packedUnit ru typed == i = True
+      | otherwise = let !startM = tfStartMetrics focus in start == count ru startM && i == count u startM + packedUnit u typed
     {-# INLINE matchesRun #-}
     settled root !hu !hint !room
       | hint == i && i >= 0 && hu == u && len <= min room maxPending =
           let !focus = locateFocus u i root
-              !tm = slicePacked src off len
-           in typingWith root focus u i (cloneByteArray src off len) tm (min room maxPending - len)
+           in typingWith root focus u i (cloneByteArray src off len) (slicePacked src off len) (min room maxPending - len)
       | otherwise = case editRoot u i i t root of
           (# root', room' #) ->
             let !grown = count u (nodeMetrics root') - count u (nodeMetrics root)
@@ -299,54 +211,33 @@ insertText u i t@(TI.Text (A.ByteArray ba) off len) r = case r of
 deleteRange :: Unit -> Int -> Int -> Rope -> Rope
 deleteRange u i j r = case r of
   Typing _ base focus ru start run typed room
-    | u /= Lines && start == count ru startM && j == startU + packedLane (unitShift u) typed && i >= startU ->
-        let !size = sizeofByteArray run
-            !keep = leafOffset u (i - startU) typed run
+    | u /= Lines && start == count ru startM && j == startU + packedUnit u typed && i >= startU ->
+        let !size = sizeofByteArray run; !keep = leafOffset u (i - startU) typed run
          in if keep <= 0
               then Settled base u startU (room + size)
-              else
-                let !typed' = typed - slicePacked run keep (size - keep)
-                 in typingWith base focus ru start (cloneByteArray run 0 keep) typed' (room + size - keep)
-    where
-      !startM = tfStartMetrics focus
-      !startU = count u startM
+              else typingWith base focus ru start (cloneByteArray run 0 keep) (typed - slicePacked run keep (size - keep)) (room + size - keep)
+    where !startM = tfStartMetrics focus; !startU = count u startM
   _ -> Rope (edited u i j T.empty (rootOf r))
 
 ------------------------------------------------------------------------------
 -- Instances
 
-instance Eq Rope where
-  Rope a == Rope b = nodeMetrics a == nodeMetrics b && compareNodes a b == EQ
-
-instance Ord Rope where
-  compare (Rope a) (Rope b) = compareNodes a b
-
-instance Show Rope where
-  showsPrec p = showsPrec p . toLazyText
-
-instance Semigroup Rope where
-  (<>) = append
-  {-# INLINE (<>) #-}
-
-instance Monoid Rope where
-  mempty = empty
-  {-# INLINE mempty #-}
-
-instance IsString Rope where
-  fromString = fromText . T.pack
-  {-# INLINE fromString #-}
+instance Eq Rope where Rope a == Rope b = nodeMetrics a == nodeMetrics b && compareNodes a b == EQ
+instance Ord Rope where compare (Rope a) (Rope b) = compareNodes a b
+instance Show Rope where showsPrec p = showsPrec p . toLazyText
+instance Semigroup Rope where (<>) = append; {-# INLINE (<>) #-}
+instance Monoid Rope where mempty = empty; {-# INLINE mempty #-}
+instance IsString Rope where fromString = fromText . T.pack; {-# INLINE fromString #-}
 
 instance NFData Rope where
   rnf (Rope root) = go root
     where
       go Leaf{} = ()
       go (Inner _ _ cs) = children cs 0
-      children cs !i
-        | i >= sizeofChildren cs = ()
-        | otherwise = go (indexChildren cs i) `seq` children cs (i + 1)
+      children cs !i = if i >= sizeofChildren cs then () else go (indexChildren cs i) `seq` children cs (i + 1)
 
 ------------------------------------------------------------------------------
--- Construction
+-- Construction & deconstruction
 
 -- | The empty rope.
 empty :: Rope
@@ -366,9 +257,6 @@ fromText t = Rope (fromTextNode t)
 -- | /O(n)/. Build a rope from lazy 'TL.Text'.
 fromLazyText :: TL.Text -> Rope
 fromLazyText = TL.foldlChunks (\acc t -> acc <> fromText t) empty
-
-------------------------------------------------------------------------------
--- Deconstruction
 
 -- | /O(n)/. Flatten to strict 'Text'. Single-chunk ropes are zero-copy.
 toText :: Rope -> Text
@@ -400,9 +288,6 @@ foldlChunks' f z = \(Rope root) -> foldlNode' (\acc arr -> f acc (chunkText arr)
 chunkAt :: Unit -> Int -> Rope -> Text
 chunkAt u k (Rope root) = chunkAtNode u k root
 
-------------------------------------------------------------------------------
--- Output
-
 -- | /O(n)/. Write raw UTF-8 bytes to a 'Handle' through a 32 KiB buffer.
 hPutUtf8 :: Handle -> Rope -> IO ()
 hPutUtf8 h (Rope root) = hPutUtf8Node h root
@@ -412,7 +297,7 @@ writeFileUtf8 :: FilePath -> Rope -> IO ()
 writeFileUtf8 path rope@(Rope _) = withBinaryFile path WriteMode (`hPutUtf8` rope)
 
 ------------------------------------------------------------------------------
--- Queries
+-- Queries, slicing, and editing
 
 -- | /O(1)/. True when empty.
 null :: Rope -> Bool
@@ -435,17 +320,13 @@ metrics (Settled root _ _ _) = nodeMetrics root
 metrics (Typing _ base _ _ _ _ typed _) = nodeMetrics base <> unpackMetrics typed
 {-# INLINE metrics #-}
 
-------------------------------------------------------------------------------
--- Combining and breaking
-
 -- | /O(log n)/. Concatenate two ropes.
 append :: Rope -> Rope -> Rope
 append (Rope l) (Rope r) = Rope (appendNode l r)
 
 -- | /O(log n)/. Split at a clamped, code-point-aligned offset.
 splitAt :: Unit -> Int -> Rope -> (Rope, Rope)
-splitAt u k (Rope root) = case splitRoot u k root of
-  (# l, r #) -> (Rope l, Rope r)
+splitAt u k (Rope root) = case splitRoot u k root of (# l, r #) -> (Rope l, Rope r)
 
 -- | /O(log n)/. Prefix before an offset.
 take :: Unit -> Int -> Rope -> Rope
@@ -469,15 +350,10 @@ sliceText u i j (Rope root)
   | beyondEnd u j (nodeMetrics root) = sliceToText (byteOffsetAtNode u i root) (nodeBytes root) root
   | otherwise = sliceTextNode u (max 0 i) j root
 
-------------------------------------------------------------------------------
--- Editing
-
 -- | /O(log n + inserted bytes)/. Insert text at an offset. Consecutive
 -- insertions at the cursor are buffered in /O(1)/ up to 128 bytes.
 insert :: Unit -> Int -> Text -> Rope -> Rope
-insert u i t r
-  | T.null t = r
-  | otherwise = insertText u i t r
+insert u i t r = if T.null t then r else insertText u i t r
 {-# INLINE insert #-}
 
 -- | /O(log n)/. Delete the half-open range @[i, j)@. Suffix deletions of
@@ -495,7 +371,7 @@ replace u i j t r
   | otherwise = Rope (edited u i j t (rootOf r))
 
 ------------------------------------------------------------------------------
--- Lines
+-- Lines, unit conversion, positions, cursor, search, and diagnostics
 
 -- | /O(log n + line length)/. Zero-based line content without @\\r?\\n@.
 getLine :: Int -> Rope -> Text
@@ -510,9 +386,6 @@ getLine l r
 lines :: Rope -> [Text]
 lines (Rope root) = linesNode root
 
-------------------------------------------------------------------------------
--- Unit conversion
-
 -- | /O(log n)/. Prefix t'Metrics' at a clamped, code-point-aligned offset.
 metricsAt :: Unit -> Int -> Rope -> Metrics
 metricsAt u k (Settled root _ _ _) = metricsAtNode u k root
@@ -524,9 +397,6 @@ convert from Bytes k (Settled root _ _ _) = byteOffsetAtNode from k root
 convert from to k r = count to (metricsAt from k r)
 {-# INLINE convert #-}
 
-------------------------------------------------------------------------------
--- Positions
-
 -- | /O(log n)/. Split at a zero-based line and column (column in unit @u@).
 splitAtPosition :: Unit -> Position -> Rope -> (Rope, Rope)
 splitAtPosition u pos r = splitAt Bytes (positionToOffset u Bytes pos r) r
@@ -534,19 +404,15 @@ splitAtPosition u pos r = splitAt Bytes (positionToOffset u Bytes pos r) r
 
 -- | /O(log n)/. Prefix t'Metrics' at a clamped t'Position'.
 metricsAtPosition :: Unit -> Position -> Rope -> Metrics
-metricsAtPosition u (Position l c) (Settled root _ _ _) = case linePositionNode False u l c root of
-  Span _ at -> at
+metricsAtPosition u (Position l c) (Settled root _ _ _) = case linePositionNode False u l c root of Span _ at -> at
 metricsAtPosition u (Position l c) (Typing lazyRoot base focus _ _ run typed _) =
-  case typingLinePosition False u l c lazyRoot base focus run typed of
-    Span _ at -> at
+  case typingLinePosition False u l c lazyRoot base focus run typed of Span _ at -> at
 
 -- | /O(log n)/. Prefix t'Metrics' of the line start and the position together.
 metricsAtLineAndPosition :: Unit -> Position -> Rope -> (Metrics, Metrics)
-metricsAtLineAndPosition u (Position l c) (Settled root _ _ _) = case linePositionNode True u l c root of
-  Span line at -> (line, at)
+metricsAtLineAndPosition u (Position l c) (Settled root _ _ _) = case linePositionNode True u l c root of Span line at -> (line, at)
 metricsAtLineAndPosition u (Position l c) (Typing lazyRoot base focus _ _ run typed _) =
-  case typingLinePosition True u l c lazyRoot base focus run typed of
-    Span line at -> (line, at)
+  case typingLinePosition True u l c lazyRoot base focus run typed of Span line at -> (line, at)
 {-# INLINE metricsAtLineAndPosition #-}
 
 -- | /O(log n)/. Position (column in unit @u@) for prefix t'Metrics' from this rope.
@@ -559,11 +425,9 @@ offsetToPosition from to k (Rope root) = positionAtNode from to k root
 
 -- | /O(log n)/. Convert a t'Position' (column in @from@) to an offset in @to@.
 positionToOffset :: Unit -> Unit -> Position -> Rope -> Int
+positionToOffset from Bytes (Position l c) (Settled root _ _ _) = lineByteNode from l c root
 positionToOffset from to pos r = count to (metricsAtPosition from pos r)
 {-# INLINE positionToOffset #-}
-
-------------------------------------------------------------------------------
--- Read cursor
 
 -- | /O(log n)/. Create a read 'Cursor' positioned at the start of the rope.
 cursor :: Rope -> Cursor
@@ -571,8 +435,7 @@ cursor (Rope root) = cursorNode root
 
 -- | Like 'getLine', advancing the cursor.
 cursorGetLine :: Int -> Cursor -> (Text, Cursor)
-cursorGetLine l cur = case cursorGetLine' l cur of
-  CursorText t cur' -> (t, cur')
+cursorGetLine l cur = case cursorGetLine' l cur of CursorText t cur' -> (t, cur')
 {-# INLINE cursorGetLine #-}
 
 -- | Like 'metricsAtPosition', advancing the cursor.
@@ -594,9 +457,6 @@ cursorSliceText :: Unit -> Int -> Int -> Cursor -> Text
 cursorSliceText = cursorSliceTextNode
 {-# INLINE cursorSliceText #-}
 
-------------------------------------------------------------------------------
--- Predicate search
-
 -- | /O(log n)/. Split after the longest code-point-aligned prefix where a
 -- monotone predicate is false.
 splitWhere :: (Metrics -> Bool) -> Rope -> (Rope, Rope)
@@ -606,9 +466,6 @@ splitWhere p r = splitAt Bytes (bytes (metricsWhere p r)) r
 -- | /O(log n)/. Prefix t'Metrics' at the split point chosen by 'splitWhere'.
 metricsWhere :: (Metrics -> Bool) -> Rope -> Metrics
 metricsWhere p (Rope root) = metricsWhereNode p root
-
-------------------------------------------------------------------------------
--- Diagnostics
 
 -- | Height of the underlying B-tree (0 for a single leaf).
 height :: Rope -> Int
@@ -621,20 +478,11 @@ invariants rope = case rope of
   Typing (LazyNode root) base focus u start run typed room ->
     invariantsNode True root
       ++ map ("base: " ++) (invariantsNode True base)
-      ++ [ "run size/room out of bounds"
-         | sizeofByteArray run <= 0 || room < 0 || sizeofByteArray run + room > maxPending
-         ]
+      ++ [ "run size/room out of bounds" | sizeofByteArray run <= 0 || room < 0 || sizeofByteArray run + room > maxPending ]
       ++ [ "typing run by lines" | u == Lines ]
       ++ [ "negative typing start" | start < 0 ]
       ++ [ "focus start metrics mismatch" | tfStartMetrics focus /= metricsAtNode u start base ]
-      ++ [ "focus leaf metrics mismatch" | unpackMetrics (tfLeafMetrics focus) /= naive (tfLeafArr focus) ]
-      ++ [ "focus leaf offset mismatch"
-         | tfLeafBefore focus <> leafPrefixMetrics (tfLeafMetrics focus) (tfLeafArr focus) (tfLeafOff focus) /= tfStartMetrics focus
-         ]
-      ++ [ "typing run metrics mismatch" | unpackMetrics typed /= naive run ]
+      ++ [ "focus leaf metrics mismatch" | unpackMetrics (tfLeafMetrics focus) /= naiveMetrics (tfLeafArr focus) ]
+      ++ [ "focus leaf offset mismatch" | tfLeafBefore focus <> leafPrefixMetrics (tfLeafMetrics focus) (tfLeafArr focus) (tfLeafOff focus) /= tfStartMetrics focus ]
+      ++ [ "typing run metrics mismatch" | unpackMetrics typed /= naiveMetrics run ]
       ++ [ "rope metrics mismatch" | metrics rope /= nodeMetrics root ]
-  where
-    naive arr =
-      let bs = [byteAt arr i | i <- [0 .. sizeofByteArray arr - 1]]
-          cs = L.length (filter (not . isContByte) bs)
-       in Metrics (L.length bs) cs (cs + L.length (filter (>= 0xF0) bs)) (L.length (filter (== 0x0A) bs))
