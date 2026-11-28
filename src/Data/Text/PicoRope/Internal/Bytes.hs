@@ -19,6 +19,7 @@ module Data.Text.PicoRope.Internal.Bytes
     -- * UTF-8 and line scans
   , ChunkLine (..), isContByte, roundDownFrom, roundDown, roundUp
   , sliceCounts, lineSliceCounts, countNewlines
+  , SwarConsts (..), swarConsts, byteSum16, asciiStep, utf8Step, scanZeroBased
   , findNewline, findNewlineBack
   , scanLines, scanLinesFrom, lineSpan, lineSpanBack
   , scanColumn, scanUnits, contentEnd
@@ -33,9 +34,10 @@ import qualified Data.Text.Array as A
 import qualified Data.Text.Internal as TI
 import GHC.ByteOrder (ByteOrder (..), targetByteOrder)
 import GHC.Exts
-  ( Int (..), Int#, Ptr (..), compareByteArrays#, copyByteArray#, copyByteArrayToAddr#
-  , indexWord8Array#, indexWord8ArrayAsWord64#, newByteArray#, runRW#, sizeofByteArray#
-  , unsafeFreezeByteArray#, (-#)
+  ( ByteArray#, Int (..), Int#, Ptr (..), compareByteArrays#, copyByteArray#, copyByteArrayToAddr#
+  , indexWord64Array#, indexWord8Array#, indexWord8ArrayAsWord64#, isTrue#, newByteArray#, runRW#
+  , sizeofByteArray#, uncheckedIShiftL#, uncheckedIShiftRA#, unsafeFreezeByteArray#
+  , (+#), (-#), (<#), (<=#), (>=#)
   )
 import GHC.IO (IO (..))
 import GHC.ST (ST (..))
@@ -216,43 +218,156 @@ sliceCounts !arr !off !len
   | otherwise = sliceCountsLoop arr off len
 {-# INLINE sliceCounts #-}
 
--- | Batched 16-byte SWAR scan. Accumulates per-lane counters up to 1920 bytes
--- (<= 240 per byte lane) before reducing with 16-bit lane sums.
+-- | Opaque SWAR masks kept in registers across tight scanning loops.
+data SwarConsts = SwarConsts {-# UNPACK #-} !Word64 {-# UNPACK #-} !Word64 {-# UNPACK #-} !Word64
+
+swarConsts :: () -> SwarConsts
+swarConsts () = SwarConsts highs sevens nls64
+{-# NOINLINE swarConsts #-}
+
+-- | Accumulate per-byte non-newline indicators for one pure-ASCII 'Word64'.
+asciiStep :: Word64 -> Word64 -> Word64 -> Word64 -> Word64 -> Word64
+asciiStep !hi !s7 !nl !nnAcc !w = nnAcc + ((((w `xor` nl) + s7) .&. hi) `unsafeShiftR` 7)
+{-# INLINE asciiStep #-}
+
+-- | Accumulate continuation, 4-byte lead, and non-newline indicators for one UTF-8 'Word64'.
+utf8Step :: Word64 -> Word64 -> Word64 -> Word64 -> Word64 -> Word64 -> Word64 -> (# Word64, Word64, Word64 #)
+utf8Step !hi !s7 !nl !cAcc !fAcc !nnAcc !w =
+  let !t = w .&. (w `unsafeShiftL` 1)
+      !c' = cAcc + (((w `xor` t) .&. hi) `unsafeShiftR` 7)
+      !f' = fAcc + (((t .&. (t `unsafeShiftL` 2)) .&. hi) `unsafeShiftR` 7)
+      !x = w `xor` nl
+      !nn' = nnAcc + (((((x .&. s7) + s7) .|. x) .&. hi) `unsafeShiftR` 7)
+   in (# c', f', nn' #)
+{-# INLINE utf8Step #-}
+
+-- | Batched 16-byte two-phase SWAR scan. Runs in a register-lean pure-ASCII loop
+-- until the first non-ASCII word, then continues in the UTF-8 loop. Accumulates
+-- per-lane counters up to 1920 bytes (<= 240 per byte lane) before reducing.
 sliceCountsLoop :: ByteArray -> Int -> Int -> (# Int#, Int#, Int# #)
-sliceCountsLoop !arr !off !len
-  | len > 1920 = long off 0 0 0
-  | otherwise = go16 off 0 0 0
+sliceCountsLoop !arr !off !len = case swarConsts () of
+  SwarConsts !hi !s7 !nl
+    | len > 1920 -> long hi s7 nl off 0 0 0
+    | otherwise -> sliceCountsSmall hi s7 nl arr off len
   where
     !end = off + len
-    long !i !c !u !l
+    long !hi !s7 !nl !i !c !u !l
       | i >= end = let !(I# c#) = c; !(I# u#) = u; !(I# l#) = l in (# c#, u#, l# #)
       | otherwise =
           let !n = min 1920 (end - i)
-           in case sliceCountsLoop arr i n of (# dc#, du#, dl# #) -> long (i + n) (c + I# dc#) (u + I# du#) (l + I# dl#)
-    go16 !i !cAcc !fAcc !nAcc
+           in case sliceCountsSmall hi s7 nl arr i n of (# dc#, du#, dl# #) -> long hi s7 nl (i + n) (c + I# dc#) (u + I# du#) (l + I# dl#)
+{-# NOINLINE sliceCountsLoop #-}
+
+sliceCountsSmall :: Word64 -> Word64 -> Word64 -> ByteArray -> Int -> Int -> (# Int#, Int#, Int# #)
+sliceCountsSmall !hi !s7 !nl !arr !off !len = goAscii off 0
+  where
+    !end = off + len
+    goAscii !i !nnAcc
       | i + 16 <= end =
           let !w0 = indexWord64 arr i; !w1 = indexWord64 arr (i + 8)
-           in if (w0 .|. w1) .&. highs == 0
-                then go16 (i + 16) cAcc fAcc (nAcc + (twos - asciiNonNlBits w0 - asciiNonNlBits w1))
-                else
-                  let !cm = contBits w0 + contBits w1
-                      !fm = fourBits w0 + fourBits w1
-                      !nm = twos - nonNlBits w0 - nonNlBits w1
-                   in go16 (i + 16) (cAcc + cm) (fAcc + fm) (nAcc + nm)
-      | otherwise = go8 i (byteSum16 cAcc) (byteSum16 fAcc) (byteSum16 nAcc)
+           in if (w0 .|. w1) .&. hi == 0
+                then goAscii (i + 16) (asciiStep hi s7 nl (asciiStep hi s7 nl nnAcc w0) w1)
+                else sliceCountsUtf8 hi s7 nl arr off end len i nnAcc
+      | otherwise = tailAscii8 i nnAcc
+    tailAscii8 !i !nnAcc
+      | i + 8 <= end =
+          let !w = indexWord64 arr i
+           in if w .&. hi == 0
+                then tailAscii1 (i + 8) ((i + 8 - off) - byteSum16 (asciiStep hi s7 nl nnAcc w))
+                else sliceCountsUtf8 hi s7 nl arr off end len i nnAcc
+      | otherwise = tailAscii1 i ((i - off) - byteSum16 nnAcc)
+    tailAscii1 !i !nls
+      | i >= end = let !(I# len#) = len; !(I# l#) = nls in (# len#, len#, l# #)
+      | otherwise =
+          let !b = byteAt arr i
+           in if b < 0x80
+                then tailAscii1 (i + 1) (nls + fromEnum (b == 0x0A))
+                else sliceCountsTail1 arr end len (i + 1) (fromEnum (isContByte b)) (fromEnum (b >= 0xF0)) nls
+{-# NOINLINE sliceCountsSmall #-}
+
+sliceCountsUtf8 :: Word64 -> Word64 -> Word64 -> ByteArray -> Int -> Int -> Int -> Int -> Word64 -> (# Int#, Int#, Int# #)
+sliceCountsUtf8 !hi !s7 !nl !arr !off !end !len !i0 !nnAcc0 = go16 i0 0 0 nnAcc0
+  where
+    go16 !i !cAcc !fAcc !nnAcc
+      | i + 16 <= end =
+          let !w0 = indexWord64 arr i; !w1 = indexWord64 arr (i + 8)
+           in if (w0 .|. w1) .&. hi == 0
+                then go16 (i + 16) cAcc fAcc (asciiStep hi s7 nl (asciiStep hi s7 nl nnAcc w0) w1)
+                else case utf8Step hi s7 nl cAcc fAcc nnAcc w0 of
+                  (# c1, f1, n1 #) -> case utf8Step hi s7 nl c1 f1 n1 w1 of
+                    (# c2, f2, n2 #) -> go16 (i + 16) c2 f2 n2
+      | otherwise = go8 i (byteSum16 cAcc) (byteSum16 fAcc) ((i - off) - byteSum16 nnAcc)
     go8 !i !conts !fours !nls
       | i + 8 <= end =
           let !w = indexWord64 arr i
-           in if w .&. highs == 0
-                then go8 (i + 8) conts fours (nls + 8 - byteSum (asciiNonNlBits w))
-                else go8 (i + 8) (conts + byteSum (contBits w)) (fours + byteSum (fourBits w)) (nls + 8 - byteSum (nonNlBits w))
-      | otherwise = go1 i conts fours nls
+           in if w .&. hi == 0
+                then sliceCountsTail1 arr end len (i + 8) conts fours (nls + 8 - byteSum (asciiStep hi s7 nl 0 w))
+                else case utf8Step hi s7 nl 0 0 0 w of
+                  (# c', f', n' #) -> sliceCountsTail1 arr end len (i + 8) (conts + byteSum c') (fours + byteSum f') (nls + 8 - byteSum n')
+      | otherwise = sliceCountsTail1 arr end len i conts fours nls
+{-# NOINLINE sliceCountsUtf8 #-}
+
+sliceCountsTail1 :: ByteArray -> Int -> Int -> Int -> Int -> Int -> Int -> (# Int#, Int#, Int# #)
+sliceCountsTail1 !arr !end !len = go1
+  where
     go1 !i !conts !fours !nls
       | i >= end = let !(I# c#) = len - conts; !(I# u#) = len - conts + fours; !(I# l#) = nls in (# c#, u#, l# #)
       | otherwise =
           let !b = byteAt arr i
            in go1 (i + 1) (conts + fromEnum (isContByte b)) (fours + fromEnum (b >= 0xF0)) (nls + fromEnum (b == 0x0A))
-{-# NOINLINE sliceCountsLoop #-}
+{-# NOINLINE sliceCountsTail1 #-}
+
+-- | Aligned 0-based scan for a newly allocated chunk of length @<= 1920@ using
+-- word-indexed loads and hoisted SWAR masks.
+scanZeroBased :: Word64 -> Word64 -> Word64 -> ByteArray# -> Int# -> (# Int#, Int#, Int# #)
+scanZeroBased !hi !s7 !nl ba len = goAscii 0# 0
+  where
+    !wEnd = uncheckedIShiftRA# len 3#
+    goAscii j !nnAcc
+      | isTrue# (j +# 2# <=# wEnd) =
+          let !w0 = W64# (indexWord64Array# ba j)
+              !w1 = W64# (indexWord64Array# ba (j +# 1#))
+           in if (w0 .|. w1) .&. hi == 0
+                then goAscii (j +# 2#) (asciiStep hi s7 nl (asciiStep hi s7 nl nnAcc w0) w1)
+                else scanZeroBasedUtf8 hi s7 nl ba len j wEnd nnAcc
+      | isTrue# (j <# wEnd) =
+          let !w = W64# (indexWord64Array# ba j)
+           in if w .&. hi == 0
+                then tailAscii1 (wEnd `uncheckedIShiftL#` 3#) (I# (wEnd `uncheckedIShiftL#` 3#) - byteSum16 (asciiStep hi s7 nl nnAcc w))
+                else scanZeroBasedUtf8 hi s7 nl ba len j wEnd nnAcc
+      | otherwise = tailAscii1 (j `uncheckedIShiftL#` 3#) (I# (j `uncheckedIShiftL#` 3#) - byteSum16 nnAcc)
+    tailAscii1 i !nls
+      | isTrue# (i >=# len) = let !(I# l#) = nls in (# len, len, l# #)
+      | otherwise =
+          let !b = W8# (indexWord8Array# ba i)
+           in if b < 0x80
+                then tailAscii1 (i +# 1#) (nls + fromEnum (b == 0x0A))
+                else sliceCountsTail1 (ByteArray ba) (I# len) (I# len) (I# (i +# 1#)) (fromEnum (isContByte b)) (fromEnum (b >= 0xF0)) nls
+{-# NOINLINE scanZeroBased #-}
+
+scanZeroBasedUtf8 :: Word64 -> Word64 -> Word64 -> ByteArray# -> Int# -> Int# -> Int# -> Word64 -> (# Int#, Int#, Int# #)
+scanZeroBasedUtf8 !hi !s7 !nl ba len j0 wEnd !nnAcc0 = go j0 0 0 nnAcc0
+  where
+    go j !cAcc !fAcc !nnAcc
+      | isTrue# (j +# 2# <=# wEnd) =
+          let !w0 = W64# (indexWord64Array# ba j)
+              !w1 = W64# (indexWord64Array# ba (j +# 1#))
+           in if (w0 .|. w1) .&. hi == 0
+                then go (j +# 2#) cAcc fAcc (asciiStep hi s7 nl (asciiStep hi s7 nl nnAcc w0) w1)
+                else case utf8Step hi s7 nl cAcc fAcc nnAcc w0 of
+                  (# c1, f1, n1 #) -> case utf8Step hi s7 nl c1 f1 n1 w1 of
+                    (# c2, f2, n2 #) -> go (j +# 2#) c2 f2 n2
+      | isTrue# (j <# wEnd) =
+          let !w = W64# (indexWord64Array# ba j)
+           in if w .&. hi == 0
+                then finish cAcc fAcc (asciiStep hi s7 nl nnAcc w)
+                else case utf8Step hi s7 nl cAcc fAcc nnAcc w of
+                  (# c', f', n' #) -> finish c' f' n'
+      | otherwise = finish cAcc fAcc nnAcc
+    finish !cAcc !fAcc !nnAcc =
+      let !i = wEnd `uncheckedIShiftL#` 3#
+       in sliceCountsTail1 (ByteArray ba) (I# len) (I# len) (I# i) (byteSum16 cAcc) (byteSum16 fAcc) (I# i - byteSum16 nnAcc)
+{-# NOINLINE scanZeroBasedUtf8 #-}
 
 -- | Return @(# chars, utf16Units #)@ for @len@ valid UTF-8 bytes without counting newlines.
 lineSliceCounts :: ByteArray -> Int -> Int -> (# Int#, Int# #)

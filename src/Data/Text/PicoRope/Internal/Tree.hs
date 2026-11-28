@@ -48,26 +48,32 @@ import qualified Data.Text.Array as A
 import qualified Data.Text.Internal as TI
 import Data.Text.PicoRope.Internal.Bytes
 import GHC.Exts
-  ( Int (..), Int#, SmallArray#, SmallMutableArray#, TYPE, UnliftedType
-  , cloneSmallArray#, copySmallArray#, indexSmallArray#, newSmallArray#
-  , runRW#, sizeofSmallArray#, thawSmallArray#, unsafeFreezeSmallArray#, writeSmallArray#
+  ( ByteArray#, Int (..), Int#, RealWorld, SmallArray#, SmallMutableArray#
+  , State#, TYPE, UnliftedType, Word64#, andI#, cloneSmallArray#, copyByteArray#, copySmallArray#
+  , copySmallMutableArray#, indexSmallArray#, indexWord64Array#, indexWord8Array#, isTrue#
+  , newByteArray#, newSmallArray#, readSmallArray#, runRW#, sizeofSmallArray#, thawSmallArray#
+  , uncheckedIShiftL#, uncheckedIShiftRA#, unsafeFreezeByteArray#, unsafeFreezeSmallArray#
+  , writeSmallArray#, writeWord64Array#, (+#), (-#), (<#), (<=#), (==#), (>=#)
   )
 import GHC.ST (ST (..))
-import GHC.Word (Word64)
+import GHC.Word (Word64 (..), Word8 (..))
 
 ------------------------------------------------------------------------------
 -- Constants
 
-maxChunk, maxChildren, minChunk, minChildren, maxPending, outputBuffer :: Int
+maxChunk, maxChildren, minChunk, minChildren, maxPending, outputBuffer, chunkTarget, chunkTargetWords :: Int
 #ifdef PICO_ROPE_SMALL
 maxChunk = 16
 maxChildren = 6
+chunkTarget = 16
 outputBuffer = 4 * maxChunk
 #else
 maxChunk = 512
 maxChildren = 16
+chunkTarget = 496
 outputBuffer = 64 * maxChunk
 #endif
+chunkTargetWords = chunkTarget `quot` 8
 minChunk = maxChunk `quot` 4
 minChildren = maxChildren `quot` 2
 maxPending = maxChunk `quot` 4
@@ -501,59 +507,215 @@ beyondEnd u k total = k > n || (k == n && u /= Lines)
 ------------------------------------------------------------------------------
 -- Construction from Text
 
-treeFromSlice :: ByteArray -> Int -> Int -> Node
-treeFromSlice !arr !off !len =
-  let !sizes = levelSizes leaves
-   in case go (L.length sizes - 1) sizes 0 off# off# 0# of (# root, _, _, _ #) -> root
+-- | Single-pass fused copy+scan for an 8-byte-aligned @chunkTarget@-byte leaf.
+-- Runs in a register-lean pure-ASCII loop with hoisted SWAR masks. On the first
+-- non-ASCII pair, bulk-copies the remaining tail and finishes in the zero-spill
+-- 'scanExactUtf8' loop over the 0-based chunk.
+cloneScanExact ::
+  ByteArray# -> Int# -> Word64 -> Word64 -> Word64 -> State# RealWorld ->
+  (# State# RealWorld, Word64#, ByteArray# #)
+cloneScanExact src soffW !hi !s7 !nl s0 =
+  case newByteArray# tgt# s0 of
+    (# s1, dst #) ->
+      let goAscii sj dj !nnAcc s
+            | isTrue# (dj >=# tgtW#) =
+                case unsafeFreezeByteArray# dst s of
+                  (# s', ba #) ->
+                    let !nls = chunkTarget - byteSum16 nnAcc
+                        !(W64# pm#) = packMetrics (Metrics chunkTarget chunkTarget chunkTarget nls)
+                     in (# s', pm#, ba #)
+            | otherwise =
+                let !w0# = indexWord64Array# src sj
+                    !s1' = writeWord64Array# dst dj w0# s
+                    !w1# = indexWord64Array# src (sj +# 1#)
+                    !s2' = writeWord64Array# dst (dj +# 1#) w1# s1'
+                    !w0 = W64# w0#; !w1 = W64# w1#
+                 in if (w0 .|. w1) .&. hi == 0
+                      then goAscii (sj +# 2#) (dj +# 2#) (asciiStep hi s7 nl (asciiStep hi s7 nl nnAcc w0) w1) s2'
+                      else
+                        let !djNext = dj +# 2#
+                            !s3' =
+                              if isTrue# (djNext <# tgtW#)
+                                then
+                                  let !doneBytes = djNext `uncheckedIShiftL#` 3#
+                                   in copyByteArray# src ((sj +# 2#) `uncheckedIShiftL#` 3#) dst doneBytes (tgt# -# doneBytes) s2'
+                                else s2'
+                         in case unsafeFreezeByteArray# dst s3' of
+                              (# s4', ba #) -> (# s4', scanExactUtf8 ba dj nnAcc hi s7 nl, ba #)
+       in goAscii soffW 0# 0 s1
   where
-    target = maxChunk - 4
-    !leaves = (len + target - 1) `quot` target
-    !(q, r) = len `quotRem` leaves
-    !(I# off#) = off
-    !(I# end#) = off + len
-    go !h sizes !j prev# ideal# err# = case sizes of
-      parents : below@(children : _) ->
-        let !(cq, cr) = children `quotRem` parents
-            !first = j * cq + min j cr
-            !size = if j < cr then cq + 1 else cq
-         in case runRW# (buildInner h below first size prev# ideal# err#) of
-              (# _, node, prev'#, ideal'#, err'# #) -> (# node, prev'#, ideal'#, err'# #)
-      _ -> makeLeaf j prev# ideal# err#
-    makeLeaf !j prev# ideal# err# =
-      let !from = I# prev#
-       in if j + 1 >= leaves
-            then
-              let !nbytes = I# end# - from
-               in (# Leaf (slicePacked arr from nbytes) (cloneByteArray arr from nbytes), end#, end#, 0# #)
-            else
-              let !err1 = I# err# + r
-                  !step = err1 >= leaves
-                  !ideal1@(I# ideal1#) = I# ideal# + (if step then q + 1 else q)
-                  !(I# err2#) = if step then err1 - leaves else err1
-                  !nextPrev@(I# nextPrev#) = roundDownFrom arr ideal1
-                  !nbytes = nextPrev - from
-               in (# Leaf (slicePacked arr from nbytes) (cloneByteArray arr from nbytes), nextPrev#, ideal1#, err2# #)
-    buildInner !h below !first !size prev0# ideal0# err0# s0 =
-      case go (h - 1) below first prev0# ideal0# err0# of
-        (# k0, p1#, i1#, e1# #) ->
-          let !(I# n#) = size
-           in case newSmallArray# n# k0 s0 of
-                (# s1, mKids #) ->
-                  let loop !idx !acc p# i# e# s
-                        | idx >= size = case unsafeFreezeSmallArray# mKids s of
-                            (# s', cs #) -> (# s', Inner acc h (Children cs), p#, i#, e# #)
-                        | otherwise = case go (h - 1) below (first + idx) p# i# e# of
-                            (# k, p'#, i'#, e'# #) ->
-                              let !(I# idx#) = idx
-                               in loop (idx + 1) (acc <> nodeMetrics k) p'# i'# e'# (writeSmallArray# mKids idx# k s)
-                   in loop 1 (nodeMetrics k0) p1# i1# e1# s1
+    !(I# tgt#) = chunkTarget
+    !(I# tgtW#) = chunkTargetWords
+{-# NOINLINE cloneScanExact #-}
 
-levelSizes :: Int -> [Int]
-levelSizes = go []
+scanExactUtf8 :: ByteArray# -> Int# -> Word64 -> Word64 -> Word64 -> Word64 -> Word64#
+scanExactUtf8 ba j0 !nnAcc0 !hi !s7 !nl = go j0 0 0 nnAcc0
   where
-    go above n
-      | n <= 1 = n : above
-      | otherwise = go (n : above) ((n + maxChildren - 1) `quot` maxChildren)
+    !(I# tgtW#) = chunkTargetWords
+    go j !cAcc !fAcc !nnAcc
+      | isTrue# (j >=# tgtW#) =
+          let !conts = byteSum16 cAcc
+              !fours = byteSum16 fAcc
+              !nls = chunkTarget - byteSum16 nnAcc
+              !c = chunkTarget - conts
+              !(W64# pm#) = packMetrics (Metrics chunkTarget c (c + fours) nls)
+           in pm#
+      | otherwise =
+          let !w0 = W64# (indexWord64Array# ba j)
+              !w1 = W64# (indexWord64Array# ba (j +# 1#))
+           in if (w0 .|. w1) .&. hi == 0
+                then go (j +# 2#) cAcc fAcc (asciiStep hi s7 nl (asciiStep hi s7 nl nnAcc w0) w1)
+                else case utf8Step hi s7 nl cAcc fAcc nnAcc w0 of
+                  (# c1, f1, n1 #) -> case utf8Step hi s7 nl c1 f1 n1 w1 of
+                    (# c2, f2, n2 #) -> go (j +# 2#) c2 f2 n2
+{-# NOINLINE scanExactUtf8 #-}
+
+cloneScanAny ::
+  ByteArray# -> Int# -> Int# -> Word64 -> Word64 -> Word64 -> State# RealWorld ->
+  (# State# RealWorld, Word64#, ByteArray# #)
+cloneScanAny src off len !hi !s7 !nl s0 =
+  case newByteArray# len s0 of
+    (# s1, dst #) ->
+      case copyByteArray# src off dst 0# len s1 of
+        s2 -> case unsafeFreezeByteArray# dst s2 of
+          (# s3, ba #) -> case scanZeroBased hi s7 nl ba len of
+            (# c#, u#, l# #) ->
+              let !(W64# pm#) = packMetrics (Metrics (I# len) (I# c#) (I# u#) (I# l#))
+               in (# s3, pm#, ba #)
+{-# INLINE cloneScanAny #-}
+
+-- | Single-pass bottom-up B-tree construction with self-realigning greedy
+-- chunking, fused scan+copy leaves, and packed Word64 summation at height 1.
+treeFromSlice :: ByteArray -> Int -> Int -> Node
+treeFromSlice arr@(ByteArray ba) (I# off0) (I# len0) =
+  case swarConsts () of
+    SwarConsts !hi !s7 !nl ->
+      case runRW# (buildAll hi s7 nl) of
+        (# _, root #) -> root
+  where
+    !end# = off0 +# len0
+    !(I# tgt#) = chunkTarget
+    !(I# maxC#) = maxChunk
+    !(I# stopRem#) = maxChunk + minChunk
+    !(I# maxK#) = maxChildren
+
+    buildAll !hi !s7 !nl s0 =
+      let !minStep = chunkTarget - 10
+          !maxLeaves = (I# len0 `quot` minStep) + 2
+          !(I# cap#) = (maxLeaves + maxChildren - 1) `quot` maxChildren
+       in case buildH1 off0 s0 of
+            (# s1, h1_0, pos1# #) ->
+              if isTrue# (pos1# >=# end#)
+                then (# s1, h1_0 #)
+                else case newSmallArray# cap# h1_0 s1 of
+                  (# s2, arrH1 #) -> fillH1 arrH1 1# pos1# s2
+      where
+        nextLeaf pos# s
+          | isTrue# (rem# >=# stopRem#) =
+              let !mis# = andI# pos# 7#
+                  !cut0# = (pos# +# tgt#) -# mis#
+                  !b0 = W8# (indexWord8Array# ba cut0#)
+               in if isTrue# (mis# ==# 0#) && not (isContByte b0)
+                    then case cloneScanExact ba (uncheckedIShiftRA# pos# 3#) hi s7 nl s of
+                      (# s1, pm#, chunk #) -> (# s1, pm#, Leaf (W64# pm#) (ByteArray chunk), cut0# #)
+                    else
+                      let !cut# = if isContByte b0 then case roundDownFrom arr (I# cut0#) of I# c -> c else cut0#
+                       in case cloneScanAny ba pos# (cut# -# pos#) hi s7 nl s of
+                            (# s1, pm#, chunk #) -> (# s1, pm#, Leaf (W64# pm#) (ByteArray chunk), cut# #)
+          | isTrue# (rem# <=# maxC#) =
+              case cloneScanAny ba pos# rem# hi s7 nl s of
+                (# s1, pm#, chunk #) -> (# s1, pm#, Leaf (W64# pm#) (ByteArray chunk), end# #)
+          | otherwise =
+              let !half# = pos# +# uncheckedIShiftRA# rem# 1#
+                  !(I# cut#) = roundDownFrom arr (I# half#)
+               in case cloneScanAny ba pos# (cut# -# pos#) hi s7 nl s of
+                    (# s1, pm#, chunk #) -> (# s1, pm#, Leaf (W64# pm#) (ByteArray chunk), cut# #)
+          where
+            !rem# = end# -# pos#
+        {-# INLINE nextLeaf #-}
+
+        buildH1 pos0# s =
+          case nextLeaf pos0# s of
+            (# s1, pm0#, k0, pos1# #) ->
+              case newSmallArray# maxK# k0 s1 of
+                (# s2, mKids #) -> loop 1# (W64# pm0#) pos1# s2
+                  where
+                    loop idx# !accPm pos# st
+                      | isTrue# (idx# >=# maxK#) || isTrue# (pos# >=# end#) =
+                          if isTrue# (idx# ==# maxK#)
+                            then case unsafeFreezeSmallArray# mKids st of
+                              (# s', cs #) -> (# s', Inner (unpackMetrics accPm) 1 (Children cs), pos# #)
+                            else case newSmallArray# idx# k0 st of
+                              (# s', mTrim #) ->
+                                case unsafeFreezeSmallArray# mTrim (copySmallMutableArray# mKids 0# mTrim 0# idx# s') of
+                                  (# s'', cs #) -> (# s'', Inner (unpackMetrics accPm) 1 (Children cs), pos# #)
+                      | otherwise =
+                          case nextLeaf pos# st of
+                            (# s', pm#, k, pos'# #) ->
+                              loop (idx# +# 1#) (accPm + W64# pm#) pos'# (writeSmallArray# mKids idx# k s')
+
+        fillH1 arrH1 cnt# pos# s
+          | isTrue# (pos# >=# end#) = finishLevel 1 arrH1 cnt# s
+          | otherwise =
+              case buildH1 pos# s of
+                (# s1, node, pos'# #) ->
+                  fillH1 arrH1 (cnt# +# 1#) pos'# (writeSmallArray# arrH1 cnt# node s1)
+
+    finishLevel !h lvlArr cnt# s0 =
+      case readSmallArray# lvlArr (cnt# -# 1#) s0 of
+        (# s1, lastN #) -> case lastN of
+          Inner mR _ csR | sizeofChildren csR < minChildren ->
+            case readSmallArray# lvlArr (cnt# -# 2#) s1 of
+              (# s2, prevN #) -> case prevN of
+                Inner mL _ csL ->
+                  let !nl = sizeofChildren csL; !nr = sizeofChildren csR
+                      !half = (nl + nr + 1) `quot` 2
+                      !t = nl - half
+                      !m1 = sumMetrics h csL 0 half
+                      !nL' = Inner m1 h (cloneChildren csL 0 half)
+                      !nR' = Inner ((mL <> mR) `subMetrics` m1) h (append2 csL half t csR 0 nr)
+                      !s3 = writeSmallArray# lvlArr (cnt# -# 2#) nL' s2
+                      !s4 = writeSmallArray# lvlArr (cnt# -# 1#) nR' s3
+                   in groupUp h lvlArr cnt# s4
+                _ -> unreachable "treeFromSlice"
+          _ -> groupUp h lvlArr cnt# s1
+
+    groupUp !h lvlArr cnt# s0
+      | isTrue# (cnt# <=# maxK#) =
+          case readSmallArray# lvlArr 0# s0 of
+            (# s1, k0 #) ->
+              case newSmallArray# cnt# k0 s1 of
+                (# s2, mRoot #) ->
+                  let !s3 = copySmallMutableArray# lvlArr 0# mRoot 0# cnt# s2
+                   in case unsafeFreezeSmallArray# mRoot s3 of
+                        (# s4, cs #) ->
+                          let !kids = Children cs
+                           in (# s4, Inner (sumMetrics (h + 1) kids 0 (I# cnt#)) (h + 1) kids #)
+      | otherwise =
+          let !(I# pCap#) = (I# cnt# + maxChildren - 1) `quot` maxChildren
+           in case buildGroup lvlArr 0# maxK# s0 of
+                (# s1, p0 #) ->
+                  case newSmallArray# pCap# p0 s1 of
+                    (# s2, pArr #) -> loopP pArr 1# maxK# s2
+      where
+        loopP pArr pIdx# cOff# s
+          | isTrue# (cOff# >=# cnt#) = finishLevel (h + 1) pArr pIdx# s
+          | otherwise =
+              let !rem# = cnt# -# cOff#
+                  !sz# = if isTrue# (rem# <# maxK#) then rem# else maxK#
+               in case buildGroup lvlArr cOff# sz# s of
+                    (# s1, p #) ->
+                      loopP pArr (pIdx# +# 1#) (cOff# +# sz#) (writeSmallArray# pArr pIdx# p s1)
+        buildGroup srcA cOff# sz# s =
+          case readSmallArray# srcA cOff# s of
+            (# s1, k0 #) ->
+              case newSmallArray# sz# k0 s1 of
+                (# s2, mKids #) ->
+                  let !s3 = copySmallMutableArray# srcA cOff# mKids 0# sz# s2
+                   in case unsafeFreezeSmallArray# mKids s3 of
+                        (# s4, cs #) ->
+                          let !kids = Children cs
+                           in (# s4, Inner (sumMetrics (h + 1) kids 0 (I# sz#)) (h + 1) kids #)
 
 fromTextNode :: Text -> Node
 fromTextNode (TI.Text (A.ByteArray ba) off len)

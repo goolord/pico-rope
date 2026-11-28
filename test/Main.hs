@@ -59,6 +59,7 @@ main =
       [ testGroup
           "conversions"
           [ testProperty "fromText / toText" prop_roundtrip
+          , testProperty "fromText sliced offsets" prop_fromTextSliced
           , testProperty "lazy text" prop_lazy
           , testProperty "toChunks" prop_chunks
           , testProperty "chunkAt" prop_chunkAt
@@ -379,6 +380,13 @@ holds r t =
 
 prop_roundtrip :: Doc -> Property
 prop_roundtrip (Doc t) = holds (Rope.fromText t) t
+
+prop_fromTextSliced :: Doc -> Property
+prop_fromTextSliced (Doc t) =
+  forAll (choose (0, min 15 (T.length t))) $ \d ->
+    forAll (choose (0, max 0 (T.length t - d))) $ \n ->
+      let s = T.take n (T.drop d t)
+       in holds (Rope.fromText s) s
 
 prop_lazy :: [Doc] -> Property
 prop_lazy docs =
