@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            ghc: '9.4.8'
+          - os: ubuntu-latest
+            ghc: '9.6.7'
+          - os: ubuntu-latest
+            ghc: '9.8.4'
+          - os: ubuntu-latest
+            ghc: '9.10.3'
+          - os: ubuntu-latest
+            ghc: '9.12.4'
+          - os: ubuntu-latest
+            ghc: '9.14.1'
+            docs: true
+          - os: macos-14
+            ghc: '9.10.3'
+          - os: macos-14
+            ghc: '9.12.4'
+          - os: windows-latest
+            ghc: '9.6.7'
+          - os: windows-latest
+            ghc: '9.10.3'
+          - os: windows-latest
+            ghc: '9.12.4'
+          - os: windows-latest
+            ghc: '9.14.1'
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: latest
+
+      - name: Configure and test
+        run: |
+          cabal update
+          cabal test all --test-show-details=direct
+
+      - name: Haddock and package check
+        if: matrix.docs
+        run: |
+          cabal haddock lib:pico-rope
+          cabal check
+          cabal sdist

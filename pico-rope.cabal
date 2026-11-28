@@ -1,0 +1,121 @@
+cabal-version:      3.0
+name:               pico-rope
+version:            0.1.0.0
+synopsis:           Persistent B-tree text rope for editors and language servers
+description:
+    A persistent UTF-8 text rope for editors and language servers.
+
+    * Bounded UTF-8 chunks (up to 512 bytes) in a strict unlifted B-tree
+      (@Leaf@ packs all four metrics into one @Word64@; 3 words per leaf).
+
+    * Tracks UTF-8 bytes, Unicode code points, UTF-16 code units, and line
+      breaks in every node for @O(log n)@ indexing, line/column lookup, and
+      unit conversion.
+
+    * Bounded cursor buffer for consecutive typing and suffix backspaces,
+      plus a read cursor for @O(1)@ amortized sequential passes.
+
+license:            MIT
+license-file:       LICENSE
+author:             goolord
+maintainer:         zacharyachurchill@gmail.com
+category:           Text
+build-type:         Simple
+tested-with:        GHC ==9.4.8 || ==9.6.7 || ==9.8.4 || ==9.10.3 || ==9.12.4 || ==9.14.1
+extra-doc-files:
+    CHANGELOG.md
+    README.md
+
+common defaults
+    default-language: GHC2021
+    ghc-options:      -Wall -Widentities
+
+common library-depends
+    build-depends:
+        base    >=4.17 && <4.23,
+        deepseq >=1.4  && <1.6,
+        text    >=2.0  && <2.2
+
+common test-depends
+    build-depends:
+        base,
+        bytestring              >=0.11  && <0.13,
+        directory               >=1.3   && <1.4,
+        QuickCheck              >=2.14  && <2.19,
+        quickcheck-classes-base >=0.6.2 && <0.7,
+        tasty                   >=1.4   && <1.6,
+        tasty-quickcheck        >=0.10  && <0.12,
+        text
+
+library
+    import:           defaults
+    import:           library-depends
+    exposed-modules:
+        Data.Text.PicoRope
+        Data.Text.PicoRope.Internal.Bytes
+        Data.Text.PicoRope.Internal.Tree
+        Data.Text.PicoRope.Internal.Query
+
+    hs-source-dirs:   src
+
+test-suite pico-rope-test
+    import:           defaults
+    import:           test-depends
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   test
+    main-is:          Main.hs
+    ghc-options:      -rtsopts -threaded "-with-rtsopts=-N"
+    build-depends:    pico-rope
+
+-- Exercise deep trees and frequent splits/merges with 16-byte chunks.
+test-suite pico-rope-test-small
+    import:           defaults
+    import:           library-depends
+    import:           test-depends
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   test src
+    main-is:          Main.hs
+    other-modules:
+        Data.Text.PicoRope
+        Data.Text.PicoRope.Internal.Bytes
+        Data.Text.PicoRope.Internal.Tree
+        Data.Text.PicoRope.Internal.Query
+
+    cpp-options:      -DPICO_ROPE_SMALL
+    ghc-options:      -rtsopts -threaded "-with-rtsopts=-N"
+
+flag compare-text-rope
+    description: Benchmark against text-rope.
+    default:     False
+    manual:      True
+
+flag compare-nano-rope
+    description: Benchmark against nano-rope.
+    default:     False
+    manual:      True
+
+benchmark pico-rope-bench
+    import:           defaults
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   bench
+    main-is:          Main.hs
+    other-modules:
+        Lsp
+        Memory
+        Rand
+
+    ghc-options:      -rtsopts "-with-rtsopts=-A32m -T"
+    build-depends:
+        base,
+        deepseq,
+        pico-rope,
+        tasty-bench >=0.3 && <0.6,
+        text
+
+    if flag(compare-text-rope)
+        build-depends: text-rope >=0.3 && <0.4
+        cpp-options:   -DCOMPARE_TEXT_ROPE
+
+    if flag(compare-nano-rope)
+        build-depends: nano-rope >=0.1 && <0.2
+        cpp-options:   -DCOMPARE_NANO_ROPE
